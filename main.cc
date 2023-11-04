@@ -125,7 +125,8 @@ int safe_open(const string& path, struct stat *stat_buf)
     fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 
     /* Advise the kernel that we won't need the content of the file in the
-     * cache */
+     * cache, note that POSIX_FADV_NOREUSE is a noop since kernel 2.6.18
+     */
     #ifdef POSIX_FADV_NOREUSE
     posix_fadvise(fd, 0, 0, POSIX_FADV_NOREUSE);
     #endif
