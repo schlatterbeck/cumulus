@@ -494,6 +494,14 @@ def cmd_remove_old_snapshots(args):
         snapshots for "Fri" and then for "Sat" -- the net result is that
         after this you only have backups for the last week left!
 
+        There is a --rm-cutoff option that, by default, is set to the
+        current date. Only snapshots *younger* than that date are
+        removed. So by default, nothing should be removed unless you
+        explicitly specify a date using the rm-cutoff option. The format
+        for this option is YYYY-mm-dd[THH:MM:SS], the 'T' being an
+        explicit 'T' and Y stands for year, m for month, d for day, H
+        for hour, M for minute and S for seconds.
+
         After running this command you need to do a garbage-collect run.
         We currently only remove the top-level snapshot file.
 
@@ -526,15 +534,37 @@ def cmd_remove_old_snapshots(args):
     latest_weekly = {}
     to_remove = {}
     backend = store.backend
+    cutoff = None
+    if options.rm_cutoff:
+        for fmt in '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M', '%Y-%m-%d':
+            try:
+                t = datetime.strptime (options.rm_cutoff, fmt)
+                cutoff = t
+                break
+            except ValueError:
+                pass
+    else:
+        cutoff = datetime.now ()
+    if not cutoff:
+        assert options.rm_cutoff
+        s = "Unknown --rm-cutoff option: %s" % options.rm_cutoff
+        print(s, file=sys.stderr)
+        return
+
     for snapname in store.list_snapshots():
         scheme, timestamp = snapname.rsplit('-', 1)
         dt = datetime.strptime(timestamp, "%Y%m%dT%H%M%S")
+        origdt = dt
         dt += td
         weekday = dt.strftime('%a')
         weekno = (int (dt.strftime('%d')) - 1) // 7
         datebyname[snapname] = dt
         prettybyname[snapname] = dt.strftime('%b')
-        if weekday != opts['weekday']:
+        if origdt <= cutoff:
+            #print(snapname, prettybyname [snapname], end=' ')
+            #print("kept")
+            continue
+        elif weekday != opts['weekday']:
             prettybyname[snapname] = dt.strftime('%a')
             if (scheme, weekday) in latest_daily:
                 olddt = datebyname[latest_daily[scheme, weekday]]
@@ -587,6 +617,8 @@ def main(argv):
                       help="increase verbosity")
     parser.add_option("-n", "--dry-run", action="store_true", dest="dry_run",
                       default=False, help="dry run")
+    parser.add_option("--rm-cutoff",
+                      help="Cutoff-date for remove-old-snapshots, default: now")
     parser.add_option("--latest", dest="latest", type="int", default=0,
                       help="List latest n snapshots for list-snapshot-sizes")
     parser.add_option("--store", dest="store",
