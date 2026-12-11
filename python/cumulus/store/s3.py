@@ -20,36 +20,85 @@
 
 from __future__ import division, print_function, unicode_literals
 
-import os, sys, tempfile
-import boto
-from boto.exception import S3ResponseError
-from boto.s3.bucket import Bucket
-from boto.s3.key import Key
+import functools
+import inspect
+import shutil
+import tempfile
+
+import boto3
+from botocore.exceptions import ClientError, NoRegionError
 
 import cumulus.store
 
+
+def _not_found(error):
+    """Return true if a boto3 ClientError reports a missing object or bucket."""
+    if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+        return True
+    code = error.response.get("Error", {}).get("Code")
+    return code in ("404", "NoSuchBucket", "NoSuchKey", "NotFound")
+
+
 def throw_notfound(method):
-    """Decorator to convert a 404 error into a cumulus.store.NoutFoundError."""
+    """Decorator to convert a 404 error into a cumulus.store.NotFoundError."""
+    if inspect.isgeneratorfunction(method):
+        @functools.wraps(method)
+        def generator(*args, **kwargs):
+            try:
+                for item in method(*args, **kwargs):
+                    yield item
+            except ClientError as e:
+                if _not_found(e):
+                    raise cumulus.store.NotFoundError(str(e))
+                raise
+        return generator
+
+    @functools.wraps(method)
     def f(*args, **kwargs):
         try:
             return method(*args, **kwargs)
-        except S3ResponseError as e:
-            if e.status == 404:
-                raise cumulus.store.NotFoundError(e)
-            else:
-                raise
+        except ClientError as e:
+            if _not_found(e):
+                raise cumulus.store.NotFoundError(str(e))
+            raise
     return f
+
 
 class Store(cumulus.store.Store):
     def __init__(self, url):
         super(Store, self).__init__(url)
-        self.conn = boto.connect_s3(is_secure=False)
-        self.bucket = self.conn.create_bucket(url.hostname)
+        try:
+            self.client = boto3.client("s3")
+        except NoRegionError:
+            # boto2 did not require a region; keep s3:// URLs usable without
+            # one by falling back to the classic S3 endpoint.
+            self.client = boto3.client("s3", region_name="us-east-1")
+        self.bucket_name = url.hostname
+        self._ensure_bucket()
         self.prefix = url.path
         if not self.prefix.endswith("/"):
             self.prefix += "/"
         self.prefix = self.prefix.lstrip("/")
         self.scan_cache = {}
+
+    def _ensure_bucket(self):
+        try:
+            self.client.head_bucket(Bucket=self.bucket_name)
+            return
+        except ClientError as e:
+            if not _not_found(e):
+                raise
+
+        kwargs = {"Bucket": self.bucket_name}
+        region = self.client.meta.region_name
+        if region and region != "us-east-1":
+            kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}
+        try:
+            self.client.create_bucket(**kwargs)
+        except ClientError as e:
+            # A concurrent creation of our own bucket is harmless.
+            if e.response.get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
+                raise
 
     def _fullpath(self, path, is_directory=False):
         fullpath = self.prefix + path
@@ -57,50 +106,54 @@ class Store(cumulus.store.Store):
             fullpath += "/"
         return fullpath
 
-    def _get_key(self, path):
-        k = Key(self.bucket)
-        k.key = self._fullpath(path)
-        return k
-
     @throw_notfound
     def scan(self, path):
         prefix = self._fullpath(path, is_directory=True)
-        for i in self.bucket.list(prefix):
-            assert i.key.startswith(prefix)
-            self.scan_cache[i.key] = i
+        paginator = self.client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                assert obj["Key"].startswith(prefix)
+                self.scan_cache[obj["Key"]] = int(obj["Size"])
 
     @throw_notfound
     def list(self, path):
         prefix = self._fullpath(path, is_directory=True)
-        # TODO: Should use a delimiter
-        for i in self.bucket.list(prefix):
-            assert i.key.startswith(prefix)
-            yield i.key[len(prefix):]
+        paginator = self.client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                assert obj["Key"].startswith(prefix)
+                yield obj["Key"][len(prefix):]
 
     @throw_notfound
     def get(self, path):
+        response = self.client.get_object(Bucket=self.bucket_name,
+                                          Key=self._fullpath(path))
         fp = tempfile.TemporaryFile()
-        k = self._get_key(path)
-        k.get_file(fp)
-        fp.seek(0)
-        return fp
+        try:
+            shutil.copyfileobj(response["Body"], fp, 1024 * 1024)
+            fp.seek(0)
+            return fp
+        except Exception:
+            fp.close()
+            raise
+        finally:
+            response["Body"].close()
 
     @throw_notfound
     def put(self, path, fp):
-        k = self._get_key(path)
-        k.set_contents_from_file(fp)
+        self.client.upload_fileobj(fp, self.bucket_name,
+                                   self._fullpath(path))
 
     @throw_notfound
     def delete(self, path):
-        self.bucket.delete_key(self._fullpath(path))
+        self.client.delete_object(Bucket=self.bucket_name,
+                                  Key=self._fullpath(path))
 
+    @throw_notfound
     def stat(self, path):
         path = self._fullpath(path)
         if path in self.scan_cache:
-            k = self.scan_cache[path]
-        else:
-            k = self.bucket.get_key(path)
-        if k is None:
-            raise cumulus.store.NotFoundError
+            return {'size': self.scan_cache[path]}
 
-        return {'size': int(k.size)}
+        response = self.client.head_object(Bucket=self.bucket_name, Key=path)
+        return {'size': int(response['ContentLength'])}
